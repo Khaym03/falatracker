@@ -1,14 +1,17 @@
 // Package server exposes the HTTP control channel used by PAD (Power
 // Automate Desktop) and operators:
 //
-//	GET  /                          health check: {"status":"ok"}
+//	GET  /                          tracker health check (200 ok/starting/degraded, 503 unhealthy)
+//	GET  /health                    alias of GET /
+//	POST /health/ack                PAD acknowledges an alert email (silences alert_needed for the cooldown)
 //	GET  /orders[?status=ready]     processed orders (order.Record JSON list)
 //	POST /orders/{number}/loaded    PAD confirms it loaded the order into Dynamics
 //	POST /shutdown                  stops the process gracefully
 //
-// Typical PAD flow: check the health endpoint (start falatracker if it is
-// down), GET /orders?status=ready, load each order whose billing_date has
-// arrived, then POST /orders/{number}/loaded.
+// Typical PAD flow: call GET / (start falatracker if the connection fails; if
+// alert_needed is true or status is 503, send an alert email with last_error
+// and last_error_screenshot, then POST /health/ack), GET /orders?status=ready,
+// load each order whose billing_date has arrived, then POST /orders/{number}/loaded.
 package server
 
 import (
@@ -22,6 +25,7 @@ import (
 	"time"
 
 	"github.com/Khaym03/falatracker/internal/order"
+	"github.com/Khaym03/falatracker/internal/tracker"
 )
 
 // OrderStore is the part of order.Store the server needs.
@@ -30,21 +34,31 @@ type OrderStore interface {
 	MarkLoaded(orderNumber string, at time.Time) (order.Record, error)
 }
 
+// HealthProvider reports the tracker's health and records PAD alert
+// acknowledgements.
+type HealthProvider interface {
+	Health() tracker.Health
+	AckAlert() tracker.Health
+}
+
 // Server is the HTTP control server.
 type Server struct {
-	http  *http.Server
-	store OrderStore
-	stop  func()
-	log   *slog.Logger
+	http   *http.Server
+	store  OrderStore
+	health HealthProvider
+	stop   func()
+	log    *slog.Logger
 }
 
 // New returns a Server listening on addr. stop is called when a shutdown is
 // requested over HTTP or when the server fails unexpectedly.
-func New(addr string, store OrderStore, stop func(), log *slog.Logger) *Server {
-	s := &Server{store: store, stop: stop, log: log}
+func New(addr string, store OrderStore, health HealthProvider, stop func(), log *slog.Logger) *Server {
+	s := &Server{store: store, health: health, stop: stop, log: log}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /", s.handleHealth)
+	mux.HandleFunc("GET /{$}", s.handleHealth)
+	mux.HandleFunc("GET /health", s.handleHealth)
+	mux.HandleFunc("POST /health/ack", s.handleAckAlert)
 	mux.HandleFunc("GET /orders", s.handleListOrders)
 	mux.HandleFunc("POST /orders/{number}/loaded", s.handleOrderLoaded)
 	mux.HandleFunc("POST /shutdown", s.handleShutdown)
@@ -85,7 +99,26 @@ func (s *Server) Shutdown(ctx context.Context) error {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	if s.health == nil {
+		writeJSON(w, http.StatusOK, tracker.Health{Status: tracker.StateOK, Healthy: true})
+		return
+	}
+	h := s.health.Health()
+	code := http.StatusOK
+	if !h.Healthy {
+		code = http.StatusServiceUnavailable
+	}
+	writeJSON(w, code, h)
+}
+
+func (s *Server) handleAckAlert(w http.ResponseWriter, r *http.Request) {
+	if s.health == nil {
+		writeJSON(w, http.StatusOK, tracker.Health{Status: tracker.StateOK, Healthy: true})
+		return
+	}
+	h := s.health.AckAlert()
+	s.log.Info("alert acknowledged", "remote_addr", r.RemoteAddr, "status", h.Status)
+	writeJSON(w, http.StatusOK, h)
 }
 
 func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {

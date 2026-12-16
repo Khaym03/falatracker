@@ -20,6 +20,7 @@ import (
 	"github.com/Khaym03/falatracker/internal/browser"
 	"github.com/Khaym03/falatracker/internal/logging"
 	"github.com/Khaym03/falatracker/internal/portal"
+	"github.com/Khaym03/falatracker/internal/tracker"
 	"github.com/Khaym03/falatracker/internal/version"
 )
 
@@ -33,19 +34,21 @@ const (
 type runFunc func(ctx context.Context, cfg app.Config, log *slog.Logger) error
 
 type options struct {
-	env             string
-	logLevel        string
-	logFile         string
-	envFile         string
-	interval        time.Duration
-	addr            string
-	shutdownTimeout time.Duration
-	headless        bool
-	userDataDir     string
-	debugPort       int
-	trace           bool
-	dataDir         string
-	conversion      conversionOptions
+	env                string
+	logLevel           string
+	logFile            string
+	envFile            string
+	interval           time.Duration
+	addr               string
+	shutdownTimeout    time.Duration
+	headless           bool
+	userDataDir        string
+	debugPort          int
+	trace              bool
+	dataDir            string
+	unhealthyThreshold int
+	alertCooldown      time.Duration
+	conversion         conversionOptions
 }
 
 // Execute runs the CLI and returns the process exit code.
@@ -88,6 +91,8 @@ func newRootCmd(run runFunc) *cobra.Command {
 	f.IntVar(&opts.debugPort, "debug-port", 9222, "browser remote debugging port; 0 picks a free one")
 	f.BoolVar(&opts.trace, "trace", true, "trace browser actions (logged at debug level)")
 	f.StringVar(&opts.dataDir, "data-dir", "data", "folder for the order store and the per-order files")
+	f.IntVar(&opts.unhealthyThreshold, "unhealthy-threshold", tracker.DefaultUnhealthyThreshold, "consecutive failed cycles before reporting unhealthy (HTTP 503)")
+	f.DurationVar(&opts.alertCooldown, "alert-cooldown", tracker.DefaultAlertCooldown, "how long POST /health/ack silences alert_needed while unhealthy")
 	addConversionFlags(f, &opts.conversion)
 
 	cmd.AddCommand(newVersionCmd(), newConvertCmd())
@@ -136,6 +141,12 @@ func (o options) validate() error {
 	if o.shutdownTimeout <= 0 {
 		return errors.New("--shutdown-timeout must be greater than zero")
 	}
+	if o.unhealthyThreshold <= 0 {
+		return errors.New("--unhealthy-threshold must be greater than zero")
+	}
+	if o.alertCooldown <= 0 {
+		return errors.New("--alert-cooldown must be greater than zero")
+	}
 	return nil
 }
 
@@ -166,9 +177,11 @@ func (o options) config(log *slog.Logger) (app.Config, error) {
 			DebugPort:   o.debugPort,
 			Trace:       o.trace,
 		},
-		Credential: cred,
-		DataDir:    o.dataDir,
-		Converter:  conv,
+		Credential:         cred,
+		DataDir:            o.dataDir,
+		Converter:          conv,
+		UnhealthyThreshold: o.unhealthyThreshold,
+		AlertCooldown:      o.alertCooldown,
 	}, nil
 }
 

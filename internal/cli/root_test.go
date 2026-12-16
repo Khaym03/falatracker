@@ -73,6 +73,9 @@ func TestDefaults(t *testing.T) {
 	if cfg.DataDir != "data" || cfg.Converter == nil {
 		t.Errorf("DataDir = %q, Converter = %v", cfg.DataDir, cfg.Converter)
 	}
+	if cfg.UnhealthyThreshold != 3 || cfg.AlertCooldown != 6*time.Hour {
+		t.Errorf("unexpected health defaults: threshold=%d cooldown=%v", cfg.UnhealthyThreshold, cfg.AlertCooldown)
+	}
 }
 
 // A bad template is detected at startup, before the browser is launched.
@@ -96,6 +99,8 @@ func TestFlags(t *testing.T) {
 		"--user-data-dir", "/tmp/profile",
 		"--debug-port", "0",
 		"--trace=false",
+		"--unhealthy-threshold", "5",
+		"--alert-cooldown", "2h",
 	)
 	if err != nil {
 		t.Fatalf("execute: %v", err)
@@ -106,6 +111,9 @@ func TestFlags(t *testing.T) {
 	}
 	if !cfg.Browser.Headless || cfg.Browser.UserDataDir != "/tmp/profile" || cfg.Browser.DebugPort != 0 || cfg.Browser.Trace {
 		t.Errorf("unexpected browser options: %+v", cfg.Browser)
+	}
+	if cfg.UnhealthyThreshold != 5 || cfg.AlertCooldown != 2*time.Hour {
+		t.Errorf("unexpected health options: threshold=%d cooldown=%v", cfg.UnhealthyThreshold, cfg.AlertCooldown)
 	}
 }
 
@@ -139,6 +147,8 @@ func TestInvalidInput(t *testing.T) {
 		{name: "unknown env", user: new("u"), password: new("p"), args: []string{"--env", "staging"}, wantErr: "unknown env"},
 		{name: "bad log level", user: new("u"), password: new("p"), args: []string{"--log-level", "loud"}, wantErr: "invalid log level"},
 		{name: "zero interval", user: new("u"), password: new("p"), args: []string{"--interval", "0s"}, wantErr: "--interval"},
+		{name: "zero unhealthy threshold", user: new("u"), password: new("p"), args: []string{"--unhealthy-threshold", "0"}, wantErr: "--unhealthy-threshold"},
+		{name: "zero alert cooldown", user: new("u"), password: new("p"), args: []string{"--alert-cooldown", "0s"}, wantErr: "--alert-cooldown"},
 		{name: "unexpected argument", user: new("u"), password: new("p"), args: []string{"extra"}, wantErr: "unknown command"},
 	}
 	for _, tt := range tests {

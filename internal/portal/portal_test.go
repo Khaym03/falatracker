@@ -2,6 +2,7 @@ package portal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -60,7 +61,8 @@ func TestListOrders(t *testing.T) {
 
 	b := browsertest.New(t)
 	rp := browsertest.Page(t, b, srv.URL)
-	s := newSession(browser.NewPage(rp, 10*time.Second), Credential{}, t.TempDir(), slog.New(slog.DiscardHandler))
+	s := newSession(browser.NewPage(rp, 10*time.Second), Credential{}, t.TempDir(), t.TempDir(), slog.New(slog.DiscardHandler))
+	s.ordersURL = srv.URL + "/purchase-orders"
 
 	orders, err := s.ListOrders(context.Background())
 	if err != nil {
@@ -89,6 +91,147 @@ func TestListOrders(t *testing.T) {
 		if orders[i] != want[i] {
 			t.Errorf("order %d = %+v, want %+v", i, orders[i], want[i])
 		}
+	}
+}
+
+func newLoginTestSession(t *testing.T, srv *httptest.Server, cred Credential) *Session {
+	t.Helper()
+	b := browsertest.New(t)
+	rp := browsertest.Page(t, b, srv.URL+"/blank")
+	s := newSession(browser.NewPage(rp, 5*time.Second), cred, t.TempDir(), t.TempDir(), slog.New(slog.DiscardHandler))
+	s.ordersURL = srv.URL + "/purchase-orders"
+	s.loginURL = srv.URL + "/auth/login"
+	s.probeTimeout = 1500 * time.Millisecond
+	return s
+}
+
+func TestLoginRejectsInvalidCredentials(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/blank", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "<html></html>") })
+	mux.HandleFunc("/purchase-orders", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/landing", http.StatusFound)
+	})
+	mux.HandleFunc("/landing", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `<html><head><title>Landing</title></head><body><a href="/login">Go</a></body></html>`)
+	})
+	mux.HandleFunc("/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			fmt.Fprint(w, `<html><head><title>Sign in</title></head><body>
+				<form method="post" action="/auth/login">
+					<input id="username" name="username" value="bad@example.com">
+					<span id="input-error">Invalid username or password.</span>
+					<input id="password" name="password" type="password">
+					<button type="submit">Login</button>
+				</form></body></html>`)
+			return
+		}
+		fmt.Fprint(w, `<html><head><title>Sign in</title></head><body>
+			<form method="post" action="/auth/login">
+				<input id="username" name="username">
+				<input id="password" name="password" type="password">
+				<button type="submit">Login</button>
+			</form></body></html>`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	s := newLoginTestSession(t, srv, Credential{User: "bad@example.com", Password: "wrong"})
+	err := s.Login(context.Background())
+	if !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("Login error = %v, want ErrAuthFailed", err)
+	}
+	if !strings.Contains(err.Error(), "Invalid username or password.") {
+		t.Errorf("error = %q, want portal message", err.Error())
+	}
+
+	var pe *PageError
+	if !errors.As(err, &pe) {
+		t.Fatalf("error = %T, want *PageError", err)
+	}
+	if !pe.IsAuthError() {
+		t.Error("IsAuthError = false, want true")
+	}
+	if pe.Diag.URL != srv.URL+"/auth/login" || pe.Diag.Title != "Sign in" {
+		t.Errorf("Diag = %+v", pe.Diag)
+	}
+	if _, statErr := os.Stat(pe.Diag.Screenshot); statErr != nil {
+		t.Errorf("expected screenshot at %q: %v", pe.Diag.Screenshot, statErr)
+	}
+}
+
+func TestLoginSuccessAndPostLoginLink(t *testing.T) {
+	tests := []struct {
+		name         string
+		postRedirect string
+	}{
+		{"direct to home", "/home"},
+		{"via post-login link", "/landing"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/blank", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "<html></html>") })
+			mux.HandleFunc("/purchase-orders", func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, `<html><head><title>Unauthenticated</title></head><body>please sign in</body></html>`)
+			})
+			mux.HandleFunc("/auth/login", func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					http.Redirect(w, r, tt.postRedirect, http.StatusFound)
+					return
+				}
+				fmt.Fprint(w, `<html><head><title>Sign in</title></head><body>
+					<form method="post" action="/auth/login">
+						<input id="username" name="username">
+						<input id="password" name="password" type="password">
+						<button type="submit">Login</button>
+					</form></body></html>`)
+			})
+			mux.HandleFunc("/landing", func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, `<html><head><title>Landing</title></head><body><a href="/login">Continue</a></body></html>`)
+			})
+			mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "/home", http.StatusFound)
+			})
+			mux.HandleFunc("/home", func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, `<html><head><title>Portal</title></head><body><a href="/purchase-orders">Orders</a></body></html>`)
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			s := newLoginTestSession(t, srv, Credential{User: "ok@example.com", Password: "secret"})
+			if err := s.Login(context.Background()); err != nil {
+				t.Fatalf("Login: %v", err)
+			}
+		})
+	}
+}
+
+func TestListOrdersCapturesDiagnosticsOnFailure(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `<html><head><title>Changed Portal</title></head><body>no orders link here</body></html>`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	b := browsertest.New(t)
+	rp := browsertest.Page(t, b, srv.URL)
+	s := newSession(browser.NewPage(rp, 500*time.Millisecond), Credential{}, t.TempDir(), t.TempDir(), slog.New(slog.DiscardHandler))
+	s.ordersURL = srv.URL + "/purchase-orders"
+
+	_, err := s.ListOrders(context.Background())
+	if err == nil {
+		t.Fatal("expected an error when ordersCard is missing")
+	}
+	var pe *PageError
+	if !errors.As(err, &pe) {
+		t.Fatalf("error = %T, want *PageError", err)
+	}
+	if pe.Diag.URL != srv.URL+"/" || pe.Diag.Title != "Changed Portal" {
+		t.Errorf("Diag = %+v", pe.Diag)
+	}
+	if _, statErr := os.Stat(pe.Diag.Screenshot); statErr != nil {
+		t.Errorf("expected screenshot at %q: %v", pe.Diag.Screenshot, statErr)
 	}
 }
 

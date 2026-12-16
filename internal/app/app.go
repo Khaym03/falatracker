@@ -31,6 +31,14 @@ type Config struct {
 
 	// Converter turns the reports into the standard file.
 	Converter *falabella.Converter
+
+	// UnhealthyThreshold is the number of consecutive failed cycles before the
+	// health endpoint reports unhealthy (503). Zero uses the tracker default.
+	UnhealthyThreshold int
+
+	// AlertCooldown is how long POST /health/ack suppresses alert_needed while
+	// the tracker remains unhealthy. Zero uses the tracker default.
+	AlertCooldown time.Duration
 }
 
 // StorePath returns the path of the order store inside dataDir.
@@ -38,6 +46,9 @@ func StorePath(dataDir string) string { return filepath.Join(dataDir, "orders.js
 
 // OrdersDir returns the folder of the per-order files inside dataDir.
 func OrdersDir(dataDir string) string { return filepath.Join(dataDir, "orders") }
+
+// DiagnosticsDir returns the folder where portal error screenshots are saved.
+func DiagnosticsDir(dataDir string) string { return filepath.Join(dataDir, "diagnostics") }
 
 // Run starts the HTTP server, the browser and the tracker, and blocks until
 // ctx is cancelled or a shutdown is requested over HTTP.
@@ -51,7 +62,9 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
 	}
 	log.Info("order store opened", "path", StorePath(cfg.DataDir), "orders", len(store.List("")))
 
-	srv := server.New(cfg.HTTPAddr, store, stop, log)
+	health := tracker.NewHealthMonitor(cfg.UnhealthyThreshold, cfg.AlertCooldown)
+
+	srv := server.New(cfg.HTTPAddr, store, health, stop, log)
 	if err := srv.Start(); err != nil {
 		return err
 	}
@@ -61,9 +74,9 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
 		return errors.Join(err, shutdownServer(srv, cfg.ShutdownTimeout))
 	}
 
-	client := portal.New(b, cfg.Credential, OrdersDir(cfg.DataDir), log)
+	client := portal.New(b, cfg.Credential, OrdersDir(cfg.DataDir), DiagnosticsDir(cfg.DataDir), log)
 	open := func(ctx context.Context) (tracker.Session, error) { return client.Open(ctx) }
-	t := tracker.New(open, cfg.Converter, store, log)
+	t := tracker.NewWithHealth(open, cfg.Converter, store, health, log)
 
 	trackerDone := make(chan struct{})
 	go func() {

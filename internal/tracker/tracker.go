@@ -38,17 +38,32 @@ type Store interface {
 
 // Tracker runs download cycles.
 type Tracker struct {
-	open  OpenFunc
-	conv  Converter
-	store Store
-	log   *slog.Logger
-	now   func() time.Time
+	open   OpenFunc
+	conv   Converter
+	store  Store
+	health *HealthMonitor
+	log    *slog.Logger
+	now    func() time.Time
 }
 
-// New returns a Tracker.
+// New returns a Tracker with default health monitoring.
 func New(open OpenFunc, conv Converter, store Store, log *slog.Logger) *Tracker {
-	return &Tracker{open: open, conv: conv, store: store, log: log, now: time.Now}
+	return NewWithHealth(open, conv, store, NewHealthMonitor(DefaultUnhealthyThreshold, DefaultAlertCooldown), log)
 }
+
+// NewWithHealth returns a Tracker reporting cycle health to health.
+func NewWithHealth(open OpenFunc, conv Converter, store Store, health *HealthMonitor, log *slog.Logger) *Tracker {
+	if health == nil {
+		health = NewHealthMonitor(DefaultUnhealthyThreshold, DefaultAlertCooldown)
+	}
+	return &Tracker{open: open, conv: conv, store: store, health: health, log: log, now: time.Now}
+}
+
+// Health returns the current tracker health snapshot.
+func (t *Tracker) Health() Health { return t.health.Health() }
+
+// AckAlert acknowledges the current alert state.
+func (t *Tracker) AckAlert() Health { return t.health.AckAlert() }
 
 // Start runs a cycle right away and then every interval, until ctx is done.
 func (t *Tracker) Start(ctx context.Context, interval time.Duration) {
@@ -73,15 +88,41 @@ func (t *Tracker) runCycle(ctx context.Context) {
 	start := time.Now()
 	t.log.Debug("cycle started")
 
-	processed, err := t.RunOnce(ctx)
+	processed, orderErr, failedOrders, err := t.runOnce(ctx)
 	if ctx.Err() != nil {
 		return // shutting down; the error is just the cancellation
 	}
 	if err != nil {
-		t.log.Error("cycle failed", "error", err, "processed", processed, "duration", time.Since(start))
+		t.health.RecordFailure(err)
+		t.log.Error("cycle failed", errorLogAttrs(err, "processed", processed, "duration", time.Since(start))...)
 		return
 	}
+	if failedOrders > 0 {
+		t.health.RecordFailure(orderErr)
+		t.log.Warn("cycle finished with order failures",
+			"processed", processed,
+			"failed_orders", failedOrders,
+			"duration", time.Since(start),
+		)
+		return
+	}
+	t.health.RecordSuccess()
 	t.log.Info("cycle finished", "processed", processed, "duration", time.Since(start))
+}
+
+func errorLogAttrs(err error, extra ...any) []any {
+	attrs := append([]any{"error", err}, extra...)
+	url, title, shot := extractDiagnostic(err)
+	if url != "" {
+		attrs = append(attrs, "url", url)
+	}
+	if title != "" {
+		attrs = append(attrs, "title", title)
+	}
+	if shot != "" {
+		attrs = append(attrs, "screenshot", shot)
+	}
+	return attrs
 }
 
 // RunOnce logs in and processes every pending order: download its reports,
@@ -93,27 +134,34 @@ func (t *Tracker) runCycle(ctx context.Context) {
 // order cannot block the others. A failure to save the record stops the
 // cycle, because without the store the dedup rule cannot be trusted.
 func (t *Tracker) RunOnce(ctx context.Context) (int, error) {
+	processed, _, _, err := t.runOnce(ctx)
+	return processed, err
+}
+
+func (t *Tracker) runOnce(ctx context.Context) (int, error, int, error) {
 	s, err := t.open(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("open session: %w", err)
+		return 0, nil, 0, fmt.Errorf("open session: %w", err)
 	}
 	if err := s.Login(ctx); err != nil {
-		return 0, fmt.Errorf("login: %w", err)
+		return 0, nil, 0, fmt.Errorf("login: %w", err)
 	}
 
 	attempted := make(map[string]bool)
 	processed := 0
+	failedOrders := 0
+	var firstOrderErr error
 
 	for {
 		// The list is read again after every download because the page is reloaded.
 		orders, err := s.ListOrders(ctx)
 		if err != nil {
-			return processed, fmt.Errorf("list orders: %w", err)
+			return processed, firstOrderErr, failedOrders, fmt.Errorf("list orders: %w", err)
 		}
 
 		next, ok := t.nextPending(orders, attempted)
 		if !ok {
-			return processed, nil
+			return processed, firstOrderErr, failedOrders, nil
 		}
 		attempted[next.OrderNumber] = true
 
@@ -128,14 +176,18 @@ func (t *Tracker) RunOnce(ctx context.Context) (int, error) {
 		rec, err := t.process(ctx, s, next.OrderNumber)
 		if err != nil {
 			if ctx.Err() != nil {
-				return processed, ctx.Err()
+				return processed, firstOrderErr, failedOrders, ctx.Err()
 			}
-			log.Error("order failed, will retry next cycle", "error", err)
+			failedOrders++
+			if firstOrderErr == nil {
+				firstOrderErr = fmt.Errorf("order %s: %w", next.OrderNumber, err)
+			}
+			log.Error("order failed, will retry next cycle", errorLogAttrs(err)...)
 			continue
 		}
 
 		if err := t.store.Save(rec); err != nil {
-			return processed, fmt.Errorf("save order %s: %w", rec.OrderNumber, err)
+			return processed, firstOrderErr, failedOrders, fmt.Errorf("save order %s: %w", rec.OrderNumber, err)
 		}
 		processed++
 

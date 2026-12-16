@@ -237,7 +237,7 @@ func TestRunOnceErrors(t *testing.T) {
 
 func TestRunOnceStopsWhenContextCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &cancellingSession{fakeSession: fakeSession{orders: []order.PurchaseOrder{pending("1"), pending("2")}}, cancel: cancel}
+	s := &cancellingSession{orders: []order.PurchaseOrder{pending("1"), pending("2")}, cancel: cancel}
 
 	open := func(context.Context) (Session, error) { return s, nil }
 	_, err := New(open, &fakeConverter{}, order.NewMemoryStore(), discard()).RunOnce(ctx)
@@ -305,5 +305,125 @@ func TestStartKeepsRunningAfterAFailedCycle(t *testing.T) {
 
 	if got := cycles.Load(); got != 2 {
 		t.Errorf("cycles = %d, want 2", got)
+	}
+}
+
+type fakeDiagErr struct {
+	msg        string
+	url        string
+	title      string
+	screenshot string
+	auth       bool
+}
+
+func (e fakeDiagErr) Error() string { return e.msg }
+func (e fakeDiagErr) ErrorDiagnostic() (string, string, string) {
+	return e.url, e.title, e.screenshot
+}
+func (e fakeDiagErr) IsAuthError() bool { return e.auth }
+
+func TestHealthMonitorTransitionsAndAckCooldown(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	m := NewHealthMonitor(3, 6*time.Hour)
+	m.now = func() time.Time { return now }
+
+	if h := m.Health(); h.Status != StateStarting || !h.Healthy || h.AlertNeeded {
+		t.Fatalf("initial = %+v, want starting/healthy", h)
+	}
+
+	m.RecordSuccess()
+	if h := m.Health(); h.Status != StateOK || !h.Healthy || h.LastSuccessAt == nil {
+		t.Fatalf("after success = %+v, want ok", h)
+	}
+
+	diagErr := fakeDiagErr{
+		msg:        "selector missing",
+		url:        "https://fbusinesscenter.com/",
+		title:      "Portal",
+		screenshot: "/data/diagnostics/last-error.png",
+	}
+
+	// Failures 1 and 2 are degraded (still healthy, no alert yet).
+	for i := 1; i <= 2; i++ {
+		now = now.Add(10 * time.Minute)
+		m.RecordFailure(diagErr)
+		h := m.Health()
+		if h.Status != StateDegraded || !h.Healthy || h.AlertNeeded || h.ConsecutiveFailures != i {
+			t.Fatalf("failure %d = %+v, want degraded", i, h)
+		}
+	}
+
+	// Failure 3 reaches threshold -> unhealthy + alert_needed with diagnostics.
+	now = now.Add(10 * time.Minute)
+	m.RecordFailure(diagErr)
+	h := m.Health()
+	if h.Status != StateUnhealthy || h.Healthy || !h.AlertNeeded {
+		t.Fatalf("failure 3 = %+v, want unhealthy + alert_needed", h)
+	}
+	if h.LastErrorURL != diagErr.url || h.LastErrorTitle != diagErr.title || h.LastErrorScreenshot != diagErr.screenshot {
+		t.Errorf("diagnostics not recorded: %+v", h)
+	}
+
+	// PAD acknowledges the alert -> alert_needed becomes false during cooldown.
+	h = m.AckAlert()
+	if h.AlertNeeded || h.AlertAckedAt == nil {
+		t.Fatalf("after ack = %+v, want alert_needed=false", h)
+	}
+	now = now.Add(5 * time.Hour)
+	if h := m.Health(); h.AlertNeeded {
+		t.Fatalf("before cooldown = %+v, want alert_needed=false", h)
+	}
+
+	// After cooldown elapses, alert_needed becomes true again as a reminder.
+	now = now.Add(time.Hour)
+	if h := m.Health(); !h.AlertNeeded {
+		t.Fatalf("after cooldown = %+v, want alert_needed=true", h)
+	}
+
+	// Recovery clears failure and ack state.
+	now = now.Add(10 * time.Minute)
+	m.RecordSuccess()
+	h = m.Health()
+	if h.Status != StateOK || !h.Healthy || h.AlertNeeded || h.ConsecutiveFailures != 0 || h.LastError != "" || h.AlertAckedAt != nil {
+		t.Fatalf("after recovery = %+v, want clean ok", h)
+	}
+}
+
+func TestHealthMonitorAuthErrorImmediatelyUnhealthy(t *testing.T) {
+	m := NewHealthMonitor(3, 6*time.Hour)
+	m.RecordFailure(fakeDiagErr{
+		msg:        "login: authentication failed: Invalid username or password.",
+		url:        "https://access-key-corp.falabella.tech/auth",
+		title:      "Sign in",
+		screenshot: "/tmp/last-error.png",
+		auth:       true,
+	})
+
+	h := m.Health()
+	if h.Status != StateUnhealthy || h.Healthy || !h.AlertNeeded {
+		t.Fatalf("auth failure = %+v, want immediate unhealthy + alert_needed", h)
+	}
+	if h.AlertReason != "authentication failed" {
+		t.Errorf("AlertReason = %q, want authentication failed", h.AlertReason)
+	}
+}
+
+func TestRunCycleTracksRepeatedOrderFailuresInHealth(t *testing.T) {
+	store := order.NewMemoryStore()
+	s := &fakeSession{
+		orders: []order.PurchaseOrder{pending("7852215")},
+		failOn: map[string]bool{"7852215": true},
+	}
+	health := NewHealthMonitor(2, time.Hour)
+	tr := NewWithHealth(func(context.Context) (Session, error) { return s, nil }, &fakeConverter{}, store, health, discard())
+
+	tr.runCycle(context.Background())
+	if h := tr.Health(); h.Status != StateDegraded || h.ConsecutiveFailures != 1 {
+		t.Fatalf("after 1st order failure = %+v, want degraded", h)
+	}
+
+	tr.runCycle(context.Background())
+	if h := tr.Health(); h.Status != StateUnhealthy || !h.AlertNeeded || h.ConsecutiveFailures != 2 {
+		t.Fatalf("after 2nd order failure = %+v, want unhealthy + alert_needed", h)
 	}
 }

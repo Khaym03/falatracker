@@ -33,14 +33,29 @@ func (p *Page) bind(ctx context.Context) (*rod.Page, context.CancelFunc) {
 	return p.rod.Context(ctx), cancel
 }
 
-// URL returns the current page URL.
-func (p *Page) URL(ctx context.Context) (string, error) {
+// PageInfo holds the current location and title of a page.
+type PageInfo struct {
+	URL   string
+	Title string
+}
+
+// Info returns the current page URL and title.
+func (p *Page) Info(ctx context.Context) (PageInfo, error) {
 	rp, cancel := p.bind(ctx)
 	defer cancel()
 
 	info, err := rp.Info()
 	if err != nil {
-		return "", fmt.Errorf("get page info: %w", err)
+		return PageInfo{}, fmt.Errorf("get page info: %w", err)
+	}
+	return PageInfo{URL: info.URL, Title: info.Title}, nil
+}
+
+// URL returns the current page URL.
+func (p *Page) URL(ctx context.Context) (string, error) {
+	info, err := p.Info(ctx)
+	if err != nil {
+		return "", err
 	}
 	return info.URL, nil
 }
@@ -51,11 +66,22 @@ func (p *Page) Navigate(ctx context.Context, url string) error {
 		if err := rp.Navigate(url); err != nil {
 			return fmt.Errorf("navigate to %s: %w", url, err)
 		}
-		if err := rp.WaitLoad(); err != nil {
+		if err := rp.WaitLoad(); err != nil && !isRedirectDuringLoad(rp, ctx, err) {
 			return fmt.Errorf("wait load of %s: %w", url, err)
 		}
 		return nil
 	})
+}
+
+// isRedirectDuringLoad reports whether err is CDP's "Inspected target
+// navigated or closed" triggered by an immediate redirect while WaitLoad was
+// running on a tab that is still open.
+func isRedirectDuringLoad(rp *rod.Page, ctx context.Context, err error) bool {
+	if ctx.Err() != nil || !strings.Contains(err.Error(), "Inspected target navigated or closed") {
+		return false
+	}
+	_, infoErr := rp.Info()
+	return infoErr == nil
 }
 
 // Click waits for the element matching selector to be visible and clicks it.
@@ -143,6 +169,75 @@ func (p *Page) ExistsXPath(ctx context.Context, xpath string, timeout time.Durat
 		_, err := rp.ElementX(xpath)
 		return err
 	})
+}
+
+// VisibleText waits up to timeout for a visible element matching selector with
+// non-empty trimmed text and returns it. Hidden elements (such as pre-rendered
+// form hints) are ignored. Returns ("", false, nil) on timeout.
+func (p *Page) VisibleText(ctx context.Context, selector string, timeout time.Duration) (string, bool, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return "", false, nil
+		}
+		tctx, cancel := context.WithTimeout(ctx, min(rem, p.timeout))
+		els, err := p.rod.Context(tctx).Elements(selector)
+		if err == nil {
+			for _, el := range els {
+				vis, visErr := el.Visible()
+				if visErr != nil || !vis {
+					continue
+				}
+				txt, txtErr := el.Text()
+				if txtErr != nil {
+					continue
+				}
+				if trimmed := strings.TrimSpace(txt); trimmed != "" {
+					cancel()
+					return trimmed, true, nil
+				}
+			}
+		}
+		cancel()
+
+		if ctx.Err() != nil {
+			return "", false, ctx.Err()
+		}
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			return "", false, err
+		}
+		if time.Now().After(deadline) {
+			return "", false, nil
+		}
+		if err := Sleep(ctx, 100*time.Millisecond); err != nil {
+			return "", false, err
+		}
+	}
+}
+
+// Screenshot captures a full-page PNG screenshot and saves it to path.
+// If ctx already has a deadline, it is respected instead of clamping to the
+// page's action timeout.
+func (p *Page) Screenshot(ctx context.Context, path string) error {
+	rp := p.rod.Context(ctx)
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		rp, cancel = p.bind(ctx)
+		defer cancel()
+	}
+
+	data, err := rp.Screenshot(true, nil)
+	if err != nil {
+		return fmt.Errorf("capture screenshot: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create screenshot dir: %w", err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		return fmt.Errorf("write screenshot: %w", err)
+	}
+	return nil
 }
 
 // RowTexts waits for at least one element matching rowSelector and returns

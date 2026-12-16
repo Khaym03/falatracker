@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,13 +11,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Khaym03/falatracker/internal/order"
+	"github.com/Khaym03/falatracker/internal/tracker"
 )
 
 func discard() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
-func newTestServer(t *testing.T, stop func()) (*Server, *order.MemoryStore) {
+func newTestServer(t *testing.T, stop func()) (*Server, *order.MemoryStore, *tracker.HealthMonitor) {
 	t.Helper()
 	store := order.NewMemoryStore()
 	for _, r := range []order.Record{
@@ -32,7 +35,9 @@ func newTestServer(t *testing.T, stop func()) (*Server, *order.MemoryStore) {
 	if stop == nil {
 		stop = func() {}
 	}
-	return New(":0", store, stop, discard()), store
+	health := tracker.NewHealthMonitor(2, time.Hour)
+	health.RecordSuccess()
+	return New(":0", store, health, stop, discard()), store, health
 }
 
 func do(t *testing.T, s *Server, method, target string) *httptest.ResponseRecorder {
@@ -43,23 +48,68 @@ func do(t *testing.T, s *Server, method, target string) *httptest.ResponseRecord
 }
 
 func TestHealth(t *testing.T) {
-	s, _ := newTestServer(t, nil)
-	rec := do(t, s, http.MethodGet, "/")
+	s, _, health := newTestServer(t, nil)
 
-	if rec.Code != http.StatusOK {
-		t.Errorf("status = %d, want 200", rec.Code)
+	for _, target := range []string{"/", "/health"} {
+		rec := do(t, s, http.MethodGet, target)
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET %s: status = %d, want 200", target, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+			t.Errorf("GET %s: Content-Type = %q, want application/json", target, ct)
+		}
+		var body tracker.Health
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.Status != tracker.StateOK || !body.Healthy || body.AlertNeeded {
+			t.Errorf("GET %s: body = %q", target, rec.Body.String())
+		}
 	}
-	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
-		t.Errorf("Content-Type = %q, want application/json", ct)
+
+	// Reaching unhealthy threshold returns 503 with alert_needed=true.
+	health.RecordFailure(errors.New("boom 1"))
+	if rec := do(t, s, http.MethodGet, "/"); rec.Code != http.StatusOK {
+		t.Errorf("degraded status = %d, want 200", rec.Code)
 	}
-	var body map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["status"] != "ok" {
-		t.Errorf("body = %q", rec.Body.String())
+	health.RecordFailure(errors.New("boom 2"))
+
+	rec := do(t, s, http.MethodGet, "/health")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unhealthy status = %d, want 503", rec.Code)
+	}
+	var unhealthy tracker.Health
+	if err := json.Unmarshal(rec.Body.Bytes(), &unhealthy); err != nil {
+		t.Fatal(err)
+	}
+	if unhealthy.Status != tracker.StateUnhealthy || unhealthy.Healthy || !unhealthy.AlertNeeded || unhealthy.LastError != "boom 2" {
+		t.Errorf("unhealthy body = %+v", unhealthy)
+	}
+
+	// PAD acknowledges the alert -> 200 OK with alert_needed=false; GET / stays 503 until recovery.
+	ack := do(t, s, http.MethodPost, "/health/ack")
+	if ack.Code != http.StatusOK {
+		t.Fatalf("POST /health/ack status = %d, want 200", ack.Code)
+	}
+	var acked tracker.Health
+	if err := json.Unmarshal(ack.Body.Bytes(), &acked); err != nil || acked.AlertNeeded {
+		t.Errorf("ack body = %q, want alert_needed=false", ack.Body.String())
+	}
+
+	afterAck := do(t, s, http.MethodGet, "/")
+	if afterAck.Code != http.StatusServiceUnavailable {
+		t.Errorf("GET / after ack status = %d, want 503", afterAck.Code)
+	}
+	var afterBody tracker.Health
+	if err := json.Unmarshal(afterAck.Body.Bytes(), &afterBody); err != nil || afterBody.AlertNeeded {
+		t.Errorf("GET / after ack body = %q, want alert_needed=false", afterAck.Body.String())
+	}
+
+	// Unknown route must not match GET /{$}.
+	if rec := do(t, s, http.MethodGet, "/unknown"); rec.Code != http.StatusNotFound {
+		t.Errorf("GET /unknown status = %d, want 404", rec.Code)
 	}
 }
 
 func TestListOrders(t *testing.T) {
-	s, _ := newTestServer(t, nil)
+	s, _, _ := newTestServer(t, nil)
 
 	tests := []struct {
 		target string
@@ -86,7 +136,7 @@ func TestListOrders(t *testing.T) {
 }
 
 func TestListOrdersEmptyIsAnArray(t *testing.T) {
-	s := New(":0", order.NewMemoryStore(), func() {}, discard())
+	s := New(":0", order.NewMemoryStore(), nil, func() {}, discard())
 	rec := do(t, s, http.MethodGet, "/orders")
 	if body := rec.Body.String(); body != "[]\n" {
 		t.Errorf("body = %q, want an empty JSON array", body)
@@ -94,14 +144,14 @@ func TestListOrdersEmptyIsAnArray(t *testing.T) {
 }
 
 func TestListOrdersInvalidStatus(t *testing.T) {
-	s, _ := newTestServer(t, nil)
+	s, _, _ := newTestServer(t, nil)
 	if rec := do(t, s, http.MethodGet, "/orders?status=done"); rec.Code != http.StatusBadRequest {
 		t.Errorf("status = %d, want 400", rec.Code)
 	}
 }
 
 func TestOrderLoaded(t *testing.T) {
-	s, store := newTestServer(t, nil)
+	s, store, _ := newTestServer(t, nil)
 
 	rec := do(t, s, http.MethodPost, "/orders/1/loaded")
 	if rec.Code != http.StatusOK {
@@ -129,7 +179,7 @@ func TestOrderLoaded(t *testing.T) {
 
 func TestShutdownEndpoint(t *testing.T) {
 	stopped := false
-	s, _ := newTestServer(t, func() { stopped = true })
+	s, _, _ := newTestServer(t, func() { stopped = true })
 
 	if rec := do(t, s, http.MethodGet, "/shutdown"); stopped {
 		t.Errorf("GET /shutdown must not stop the app (status %d)", rec.Code)
@@ -141,7 +191,7 @@ func TestShutdownEndpoint(t *testing.T) {
 
 func TestStartAndShutdown(t *testing.T) {
 	addr := freeAddr(t)
-	s := New(addr, order.NewMemoryStore(), func() {}, discard())
+	s := New(addr, order.NewMemoryStore(), nil, func() {}, discard())
 	if err := s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -168,7 +218,7 @@ func TestStartFailsWhenAddressInUse(t *testing.T) {
 	}
 	defer ln.Close()
 
-	s := New(ln.Addr().String(), order.NewMemoryStore(), func() {}, discard())
+	s := New(ln.Addr().String(), order.NewMemoryStore(), nil, func() {}, discard())
 	if err := s.Start(); err == nil {
 		t.Fatal("expected an error for an address already in use")
 	}

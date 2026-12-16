@@ -20,7 +20,7 @@ import (
 )
 
 const testPage = `<!doctype html>
-<html><body>
+<html><head><title>Test Page</title></head><body>
 <input id="name">
 <button id="show" onclick="out.textContent = document.getElementById('name').value">Show</button>
 <div id="out"></div>
@@ -245,5 +245,43 @@ func TestPageClickInRowAndWait(t *testing.T) {
 	}
 	if err := p.ClickInRowAndWait(ctx, "tbody tr", 1, "999", "a"); err == nil {
 		t.Error("expected an error for a missing row")
+	}
+}
+
+func TestPageInfoTextAndScreenshot(t *testing.T) {
+	p, _, srvURL := newTestPage(t, 5*time.Second)
+	ctx := context.Background()
+
+	info, err := p.Info(ctx)
+	if err != nil {
+		t.Fatalf("Info: %v", err)
+	}
+	if info.URL != srvURL+"/" || info.Title != "Test Page" {
+		t.Errorf("Info = %+v, want URL=%s/ Title=Test Page", info, srvURL)
+	}
+
+	got, ok, err := p.VisibleText(ctx, "#appeared", 3*time.Second)
+	if err != nil || !ok || got != "hi" {
+		t.Errorf("VisibleText(#appeared) = (%q, %v, %v), want (\"hi\", true, nil)", got, ok, err)
+	}
+
+	// #menu is display:none initially, so VisibleText must ignore it.
+	got, ok, err = p.VisibleText(ctx, "#menu", 200*time.Millisecond)
+	if err != nil || ok || got != "" {
+		t.Errorf("VisibleText(#menu hidden) = (%q, %v, %v), want (\"\", false, nil)", got, ok, err)
+	}
+
+	got, ok, err = p.VisibleText(ctx, "#never", 200*time.Millisecond)
+	if err != nil || ok || got != "" {
+		t.Errorf("VisibleText(#never) = (%q, %v, %v), want (\"\", false, nil)", got, ok, err)
+	}
+
+	shot := filepath.Join(t.TempDir(), "diag", "shot.png")
+	if err := p.Screenshot(ctx, shot); err != nil {
+		t.Fatalf("Screenshot: %v", err)
+	}
+	data, err := os.ReadFile(shot)
+	if err != nil || len(data) < 8 || string(data[:4]) != "\x89PNG" {
+		t.Errorf("screenshot file invalid: len=%d err=%v", len(data), err)
 	}
 }
